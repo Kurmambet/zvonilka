@@ -7,6 +7,9 @@ import {
   type DirectStunUrl
 } from '../composables/useDirectCall'
 import { probeDirectStun, type StunProbeResult } from '../composables/probeDirectStun'
+import SoundSettings from './SoundSettings.vue'
+import { useCallSound } from '../composables/useCallSound'
+
 const stunUrl = ref<DirectStunUrl>(DIRECT_STUN_SERVERS[0].url)
 
 const iceMode = ref<DirectIceMode>('lan')
@@ -24,13 +27,10 @@ const {
   answerCopied,
   stop,
   remoteStream,
-  microphoneOn,
-  microphoneBusy,
-  microphoneError,
-  toggleMicrophone,
   hasSrflx,
   selectedPair,
-  refreshSelectedPair
+  refreshSelectedPair,
+  replaceMicrophoneTrack
 } = useDirectCall()
 
 const incoming = ref('')
@@ -56,6 +56,54 @@ const status = computed(() => {
 
 const player = ref<HTMLAudioElement | null>(null)
 const playbackBlocked = ref(false)
+const sound = useCallSound({
+  canCapture: () => phase.value === 'connected',
+  outputPlayers: () => [player.value],
+  replaceTrack: replaceMicrophoneTrack
+})
+const {
+  selectedMicrophone,
+  microphones,
+  outputs,
+  outputId,
+  outputSupported,
+  outputNotice,
+  busy,
+  testing,
+  microphone,
+  level,
+  highPassEnabled,
+  echoCancellationEnabled,
+  noiseMode,
+  rnnoiseNotice,
+  highPassHz,
+  microphoneGain,
+  microphoneOverload,
+  testRecordingUrl,
+  testPlaying,
+  testVolume,
+  selectOutput,
+  setHighPassEnabled,
+  setHighPassHz,
+  setMicrophoneGain,
+  refreshMicrophones,
+  bindTestPlayer,
+  toggleMicrophoneTest,
+  cancelMicrophoneTest,
+  toggleTestPlayback,
+  restartTestPlayback,
+  setTestVolume,
+  microphoneError,
+  toggleMicrophone
+} = sound
+
+watch(
+  phase,
+  (value) => {
+    if (value === 'idle' || value === 'failed') sound.stopCapture()
+  },
+  { flush: 'sync' }
+)
 
 const probing = ref(false)
 const probeResults = ref<Partial<Record<DirectStunUrl, StunProbeResult | 'checking'>>>({})
@@ -126,7 +174,11 @@ async function playRemote(): Promise<void> {
   const stream = remoteStream.value
   if (!element || !stream) return
   try {
-    await element.play()
+    await sound.playOnOutput(
+      element,
+      () =>
+        player.value === element && remoteStream.value === stream && element.srcObject === stream
+    )
     if (element.srcObject === stream && remoteStream.value === stream) {
       playbackBlocked.value = false
     }
@@ -154,6 +206,7 @@ watch(outgoing, () => {
 })
 
 function reset(): void {
+  sound.stopCapture()
   stop()
   incoming.value = ''
   copyNotice.value = ''
@@ -181,7 +234,6 @@ async function copyBlock(): Promise<void> {
         <p v-if="status" role="status">{{ status }}</p>
         <p v-else class="route-label">Звонок один на один без аккаунта и комнаты</p>
       </div>
-
       <div class="call-header-actions">
         <button v-if="!canStart" class="disconnect call-disconnect" type="button" @click="reset">
           {{
@@ -200,7 +252,7 @@ async function copyBlock(): Promise<void> {
           STUN-сервер
           <select v-model="stunUrl">
             <option v-for="server in DIRECT_STUN_SERVERS" :key="server.url" :value="server.url">
-              {{ server.label }} — {{ stunStatus(server.url) }}
+              {{ server.label }} : {{ stunStatus(server.url) }}
             </option>
           </select>
         </label>
@@ -211,16 +263,11 @@ async function copyBlock(): Promise<void> {
       <label>
         Режим соединения
         <select v-model="iceMode">
-          <option value="lan">LAN — без STUN и TURN</option>
-          <option value="internet">Интернет — STUN, без TURN</option>
+          <option value="lan">LAN - без STUN и TURN</option>
+          <option value="internet">Интернет - STUN, без TURN</option>
         </select>
       </label>
-      <button
-        type="button"
-        class="primary"
-        :disabled="probing"
-        @click="createOffer(iceMode, stunUrl)"
-      >
+      <button type="button" :disabled="probing" @click="createOffer(iceMode, stunUrl)">
         Создать приглашение
       </button>
       <label for="direct-offer">Или вставьте приглашение</label>
@@ -249,7 +296,6 @@ async function copyBlock(): Promise<void> {
       >
         Ответ отправлен вручную
       </button>
-      <p v-if="copyNotice" role="status">{{ copyNotice }}</p>
     </section>
 
     <section v-if="waitingForAnswer" class="room-card" aria-label="Ответ собеседника">
@@ -263,44 +309,76 @@ async function copyBlock(): Promise<void> {
       />
       <button
         type="button"
-        class="primary"
         :disabled="applyingAnswer || !incoming.trim()"
         @click="applyAnswer(incoming)"
       >
         Применить ответ
       </button>
     </section>
-
     <audio ref="player"></audio>
-    <button v-if="playbackBlocked" type="button" @click="playRemote">
-      Включить звук собеседника
-    </button>
-
-    <button
-      v-if="phase === 'connected' || (phase === 'disconnected' && microphoneOn)"
-      type="button"
-      :disabled="microphoneBusy"
-      :aria-pressed="microphoneOn"
-      @click="toggleMicrophone"
-    >
-      {{ microphoneOn ? 'Выключить микрофон' : 'Включить микрофон' }}
-    </button>
     <section
       v-if="phase === 'connected' || phase === 'disconnected'"
       class="room-card"
       aria-label="Управление звуком"
     >
       <h3>Звук</h3>
-      <p v-if="microphoneError" role="alert">{{ microphoneError }}</p>
+      <button v-if="playbackBlocked" type="button" @click="playRemote">
+        Включить звук собеседника
+      </button>
+      <button
+        v-if="phase === 'connected' || microphone"
+        type="button"
+        :disabled="busy || testing"
+        :aria-pressed="microphone"
+        @click="toggleMicrophone"
+      >
+        {{ microphone ? 'Выключить микрофон' : 'Включить микрофон' }}
+      </button>
+      <SoundSettings
+        v-model="selectedMicrophone"
+        :microphones="microphones"
+        :outputs="outputs"
+        :output-id="outputId"
+        :output-supported="outputSupported"
+        :output-notice="outputNotice"
+        :busy="busy"
+        :testing="testing"
+        :microphone="microphone"
+        :level="level"
+        :high-pass-enabled="highPassEnabled"
+        :echo-cancellation-enabled="echoCancellationEnabled"
+        :noise-mode="noiseMode"
+        :rnnoise-notice="rnnoiseNotice"
+        :high-pass-hz="highPassHz"
+        :microphone-gain="microphoneGain"
+        :microphone-overload="microphoneOverload"
+        :test-recording-url="testRecordingUrl"
+        :test-playing="testPlaying"
+        :test-volume="testVolume"
+        @output="selectOutput"
+        @high-pass-enabled="setHighPassEnabled"
+        @echo-cancellation-enabled="echoCancellationEnabled = $event"
+        @noise-mode="noiseMode = $event"
+        @high-pass-hz="setHighPassHz"
+        @microphone-gain="setMicrophoneGain"
+        @refresh-devices="refreshMicrophones"
+        @player="bindTestPlayer"
+        @playing="testPlaying = $event"
+        @toggle-test="toggleMicrophoneTest"
+        @close-test="cancelMicrophoneTest"
+        @toggle-playback="toggleTestPlayback"
+        @restart-playback="restartTestPlayback"
+        @volume="setTestVolume"
+      />
+      <p v-if="microphoneError" class="error" role="alert">{{ microphoneError }}</p>
     </section>
 
     <section
       v-if="hasSrflx !== null || phase === 'connected'"
       class="room-card"
-      aria-labelledby="direct-route-title"
+      aria-label="Маршрут звонка"
     >
-      <h3 id="direct-route-title">Маршрут звонка</h3>
-
+      <h3>Маршрут звонка</h3>
       <p v-if="hasSrflx !== null" role="status">
         {{
           hasSrflx ? 'Внешний кандидат STUN получен (srflx).' : 'Внешний кандидат STUN не получен.'
@@ -315,7 +393,7 @@ async function copyBlock(): Promise<void> {
         <button type="button" @click="refreshSelectedPair">Обновить ICE-пару</button>
       </template>
     </section>
-
+    <p v-if="copyNotice" role="status">{{ copyNotice }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
   </main>
 </template>

@@ -286,10 +286,10 @@ async function logout(): Promise<void> {
         <button type="button" :disabled="pending" @click="switchAuthMode">
           {{ registering ? 'Назад ко входу' : 'Зарегистрироваться' }}
         </button>
+        <button type="button" :disabled="pending" @click="openDirectCall">
+          Без сервера Zvonilka
+        </button>
       </form>
-      <button type="button" :disabled="pending" @click="openDirectCall">
-        Без сервера Zvonilka
-      </button>
       <p v-if="notice" role="status">{{ notice }}</p>
     </template>
 
