@@ -1,6 +1,12 @@
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, ref, shallowRef, type Ref } from 'vue'
+import {
+  closeMicrophonePath,
+  createMicrophonePipeline,
+  DEFAULT_HIGH_PASS_HZ,
+  type MicrophonePath
+} from '../audio/microphonePipeline'
 
-type Phase = 'idle' | 'gathering' | 'waiting' | 'checking' | 'connected' | 'failed'
+type Phase = 'idle' | 'gathering' | 'waiting' | 'checking' | 'connected' | 'disconnected' | 'failed'
 type Block = {
   version: 1
   type: 'offer' | 'answer'
@@ -13,11 +19,16 @@ type Attempt = {
   callId: string
   abort: AbortController
   checkTimer?: number
+  sender?: RTCRtpSender
+  microphonePath?: MicrophonePath
+  disconnectTimer?: number
+  everConnected?: boolean
 }
 
 const MAX_BLOCK_BYTES = 64 * 1024
 const GATHER_TIMEOUT_MS = 10_000
 const CHECK_TIMEOUT_MS = 20_000
+const DISCONNECT_GRACE_MS = 5_000
 
 function parseBlock(text: string, expected: Block['type']): Block {
   if (text.length > MAX_BLOCK_BYTES || new TextEncoder().encode(text).length > MAX_BLOCK_BYTES) {
@@ -71,13 +82,35 @@ function waitForGathering(pc: RTCPeerConnection, signal: AbortSignal): Promise<v
     else check()
   })
 }
+type DirectCallState = {
+  phase: Ref<Phase>
+  error: Ref<string>
+  outgoing: Ref<string>
+  outgoingType: Ref<Block['type'] | null>
+  applyingAnswer: Ref<boolean>
+  createOffer: () => Promise<void>
+  acceptOffer: (text: string) => Promise<void>
+  applyAnswer: (text: string) => Promise<void>
+  answerCopied: () => void
+  stop: () => void
+  remoteStream: Readonly<Ref<MediaStream | null>>
+  microphoneOn: Ref<boolean>
+  microphoneBusy: Ref<boolean>
+  microphoneError: Ref<string>
+  toggleMicrophone: () => Promise<void>
+}
 
-export function useDirectCall() {
+export function useDirectCall(): DirectCallState {
   const phase = ref<Phase>('idle')
   const error = ref('')
   const outgoing = ref('')
   const outgoingType = ref<Block['type'] | null>(null)
   const applyingAnswer = ref(false)
+  const remoteStream = shallowRef<MediaStream | null>(null)
+  const microphoneOn = ref(false)
+  const microphoneBusy = ref(false)
+  const microphoneError = ref('')
+
   let current: Attempt | undefined
 
   function stop(): void {
@@ -86,8 +119,14 @@ export function useDirectCall() {
     if (attempt) {
       attempt.abort.abort()
       window.clearTimeout(attempt.checkTimer)
+      window.clearTimeout(attempt.disconnectTimer)
       attempt.pc.close()
+      closeMicrophonePath(attempt.microphonePath)
     }
+    remoteStream.value = null
+    microphoneOn.value = false
+    microphoneBusy.value = false
+    microphoneError.value = ''
     phase.value = 'idle'
     error.value = ''
     outgoing.value = ''
@@ -111,19 +150,51 @@ export function useDirectCall() {
     pc.addEventListener('iceconnectionstatechange', () => updateConnection(attempt), {
       signal: attempt.abort.signal
     })
+
+    pc.addEventListener(
+      'track',
+      ({ track }) => {
+        if (current !== attempt || track.kind !== 'audio') return
+        remoteStream.value = new MediaStream([track])
+      },
+      { signal: attempt.abort.signal }
+    )
     return attempt
   }
 
   function updateConnection(attempt: Attempt): void {
-    if (current !== attempt || !['checking', 'connected'].includes(phase.value)) return
+    if (current !== attempt) return
+    const waitingWithAnswer = phase.value === 'waiting' && outgoingType.value === 'answer'
+    if (!waitingWithAnswer && !['checking', 'connected', 'disconnected'].includes(phase.value)) {
+      return
+    }
+
     const { pc } = attempt
     if (pc.iceConnectionState === 'failed') {
-      fail('Прямой маршрут не найден.')
+      fail(attempt.everConnected ? 'Связь с собеседником потеряна.' : 'Прямой маршрут не найден.')
     } else if (pc.connectionState === 'failed') {
-      fail('Не удалось установить WebRTC-соединение.')
-    } else if (pc.connectionState === 'connected') {
+      fail(
+        attempt.everConnected
+          ? 'Связь с собеседником потеряна.'
+          : 'Не удалось установить WebRTC-соединение.'
+      )
+    } else if (pc.connectionState === 'connected' && pc.iceConnectionState !== 'disconnected') {
       window.clearTimeout(attempt.checkTimer)
+      window.clearTimeout(attempt.disconnectTimer)
+      attempt.disconnectTimer = undefined
+      attempt.everConnected = true
       phase.value = 'connected'
+    } else if (
+      attempt.everConnected &&
+      (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected')
+    ) {
+      phase.value = 'disconnected'
+      if (attempt.disconnectTimer !== undefined) return
+      attempt.disconnectTimer = window.setTimeout(() => {
+        if (current === attempt && phase.value === 'disconnected') {
+          fail('Связь с собеседником потеряна.')
+        }
+      }, DISCONNECT_GRACE_MS)
     }
   }
 
@@ -179,7 +250,7 @@ export function useDirectCall() {
     try {
       attempt = createAttempt(crypto.randomUUID())
       const { pc } = attempt
-      pc.addTransceiver('audio', { direction: 'sendrecv' })
+      attempt.sender = pc.addTransceiver('audio', { direction: 'sendrecv' }).sender
       const offer = await pc.createOffer()
       if (current !== attempt) return
       await pc.setLocalDescription(offer)
@@ -218,6 +289,7 @@ export function useDirectCall() {
         return
       }
       audio.direction = 'sendrecv'
+      attempt.sender = audio.sender
       const answer = await pc.createAnswer()
       if (current !== attempt) return
       await pc.setLocalDescription(answer)
@@ -275,6 +347,63 @@ export function useDirectCall() {
     updateConnection(current)
   }
 
+  async function toggleMicrophone(): Promise<void> {
+    const attempt = current
+    const sender = attempt?.sender
+    if (!attempt || !sender || microphoneBusy.value) return
+    if (phase.value !== 'connected' && !attempt.microphonePath) return
+
+    microphoneBusy.value = true
+    microphoneError.value = ''
+    let pendingPath: MicrophonePath | undefined
+
+    try {
+      const activePath = attempt.microphonePath
+      if (activePath) {
+        // Выключение должно освободить устройство, даже если replaceTrack отклонится.
+        attempt.microphonePath = undefined
+        closeMicrophonePath(activePath)
+        microphoneOn.value = false
+        await sender.replaceTrack(null)
+        return
+      }
+
+      pendingPath = await createMicrophonePipeline(
+        (mode) =>
+          navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: mode === 'standard'
+            }
+          }),
+        'standard',
+        () => {},
+        () => ({ gainPercent: 100, highPassHz: DEFAULT_HIGH_PASS_HZ, highPassEnabled: true })
+      )
+
+      const track = pendingPath.output.getAudioTracks()[0]
+      if (current !== attempt || attempt.pc.connectionState !== 'connected') return
+      if (!track) throw new Error('Missing microphone output track')
+
+      await sender.replaceTrack(track)
+      if (current !== attempt) return
+
+      attempt.microphonePath = pendingPath
+      pendingPath = undefined
+      microphoneOn.value = true
+    } catch (cause) {
+      if (current !== attempt) return
+      microphoneError.value =
+        cause instanceof DOMException && cause.name === 'NotAllowedError'
+          ? 'Нет доступа к микрофону. Проверьте разрешения.'
+          : 'Не удалось переключить микрофон.'
+    } finally {
+      // Сюда попадает и захват, завершившийся после сброса или выхода.
+      closeMicrophonePath(pendingPath)
+      if (current === attempt) microphoneBusy.value = false
+    }
+  }
+
   onBeforeUnmount(stop)
   return {
     phase,
@@ -286,6 +415,11 @@ export function useDirectCall() {
     acceptOffer,
     applyAnswer,
     answerCopied,
-    stop
+    stop,
+    remoteStream,
+    microphoneOn,
+    microphoneBusy,
+    microphoneError,
+    toggleMicrophone
   }
 }

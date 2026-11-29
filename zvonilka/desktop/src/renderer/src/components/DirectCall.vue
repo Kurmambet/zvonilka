@@ -14,7 +14,12 @@ const {
   acceptOffer,
   applyAnswer,
   answerCopied,
-  stop
+  stop,
+  remoteStream,
+  microphoneOn,
+  microphoneBusy,
+  microphoneError,
+  toggleMicrophone
 } = useDirectCall()
 
 const incoming = ref('')
@@ -31,10 +36,43 @@ const status = computed(() => {
       return 'Проверяем прямой маршрут'
     case 'connected':
       return 'Соединено'
+    case 'disconnected':
+      return 'Связь с собеседником потеряна. Ждём восстановления…'
     default:
       return ''
   }
 })
+
+const player = ref<HTMLAudioElement | null>(null)
+const playbackBlocked = ref(false)
+
+async function playRemote(): Promise<void> {
+  const element = player.value
+  const stream = remoteStream.value
+  if (!element || !stream) return
+  try {
+    await element.play()
+    if (element.srcObject === stream && remoteStream.value === stream) {
+      playbackBlocked.value = false
+    }
+  } catch {
+    if (element.srcObject === stream && remoteStream.value === stream) {
+      playbackBlocked.value = true
+    }
+  }
+}
+
+watch(
+  [player, remoteStream],
+  ([element, stream]) => {
+    playbackBlocked.value = false
+    if (!element) return
+    element.pause()
+    element.srcObject = stream
+    if (stream) void playRemote()
+  },
+  { flush: 'post' }
+)
 
 watch(outgoing, () => {
   copyNotice.value = ''
@@ -63,7 +101,7 @@ async function copyBlock(): Promise<void> {
 <template>
   <main class="direct-call" aria-labelledby="direct-call-title">
     <h1 id="direct-call-title">Без сервера Zvonilka</h1>
-    <p>LAN-проверка: STUN и TURN выключены, микрофон пока не используется.</p>
+    <p>LAN-проверка: STUN и TURN выключены. Микрофон включается отдельной кнопкой.</p>
 
     <template v-if="canStart">
       <button type="button" @click="createOffer">Создать приглашение</button>
@@ -104,7 +142,22 @@ async function copyBlock(): Promise<void> {
         Применить ответ
       </button>
     </template>
+    <audio ref="player"></audio>
+    <button v-if="playbackBlocked" type="button" @click="playRemote">
+      Включить звук собеседника
+    </button>
 
+    <button
+      v-if="phase === 'connected' || (phase === 'disconnected' && microphoneOn)"
+      type="button"
+      :disabled="microphoneBusy"
+      :aria-pressed="microphoneOn"
+      @click="toggleMicrophone"
+    >
+      {{ microphoneOn ? 'Выключить микрофон' : 'Включить микрофон' }}
+    </button>
+
+    <p v-if="microphoneError" role="alert">{{ microphoneError }}</p>
     <p v-if="status" role="status">{{ status }}</p>
     <p v-if="copyNotice" role="status">{{ copyNotice }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
