@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { useDirectCall, type DirectIceMode } from '../composables/useDirectCall'
+import {
+  DIRECT_STUN_SERVERS,
+  useDirectCall,
+  type DirectIceMode,
+  type DirectStunUrl
+} from '../composables/useDirectCall'
+
+const stunUrl = ref<DirectStunUrl>(DIRECT_STUN_SERVERS[0].url)
 
 const iceMode = ref<DirectIceMode>('lan')
 const emit = defineEmits<{ back: [] }>()
@@ -105,9 +112,19 @@ async function copyBlock(): Promise<void> {
 <template>
   <main class="direct-call" aria-labelledby="direct-call-title">
     <h1 id="direct-call-title">Без сервера Zvonilka</h1>
-    <p>LAN-проверка: STUN и TURN выключены. Микрофон включается отдельной кнопкой.</p>
+    <p>
+      В LAN STUN выключен. В интернете используется выбранный STUN. TURN выключен в обоих режимах.
+    </p>
 
     <template v-if="canStart">
+      <label v-if="iceMode === 'internet'">
+        STUN-сервер
+        <select v-model="stunUrl">
+          <option v-for="server in DIRECT_STUN_SERVERS" :key="server.url" :value="server.url">
+            {{ server.label }}
+          </option>
+        </select>
+      </label>
       <label>
         Режим соединения
         <select v-model="iceMode">
@@ -115,10 +132,14 @@ async function copyBlock(): Promise<void> {
           <option value="internet">Интернет — STUN, без TURN</option>
         </select>
       </label>
-      <button type="button" @click="createOffer(iceMode)">Создать приглашение</button>
+      <button type="button" @click="createOffer(iceMode, stunUrl)">Создать приглашение</button>
       <label for="direct-offer">Или вставьте приглашение</label>
       <textarea id="direct-offer" v-model="incoming" rows="3" spellcheck="false" />
-      <button type="button" :disabled="!incoming.trim()" @click="acceptOffer(incoming, iceMode)">
+      <button
+        type="button"
+        :disabled="!incoming.trim()"
+        @click="acceptOffer(incoming, iceMode, stunUrl)"
+      >
         Принять приглашение
       </button>
     </template>

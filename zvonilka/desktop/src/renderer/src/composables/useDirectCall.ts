@@ -9,8 +9,15 @@ import { readSelectedIcePair, type SelectedIcePair } from './useCallDiagnostics'
 
 export type DirectIceMode = 'lan' | 'internet'
 
-// const DIRECT_STUN_URL = 'stun:stun.l.google.com:19302'
-const DIRECT_STUN_URL = 'stun:stun.cloudflare.com:3478'
+export const DIRECT_STUN_SERVERS = [
+  { label: 'Cloudflare — UDP 3478', url: 'stun:stun.cloudflare.com:3478' },
+  { label: 'Twilio — UDP 3478', url: 'stun:global.stun.twilio.com:3478' },
+  { label: 'STUN Protocol — UDP 3478', url: 'stun:stun.stunprotocol.org:3478' },
+  { label: 'Google — UDP 19302', url: 'stun:stun.l.google.com:19302' },
+  { label: 'Google 1 — UDP 19302', url: 'stun:stun1.l.google.com:19302' },
+  { label: 'Google 2 — UDP 19302', url: 'stun:stun2.l.google.com:19302' }
+] as const
+export type DirectStunUrl = (typeof DIRECT_STUN_SERVERS)[number]['url']
 
 type Phase = 'idle' | 'gathering' | 'waiting' | 'checking' | 'connected' | 'disconnected' | 'failed'
 type Block = {
@@ -117,8 +124,8 @@ type DirectCallState = {
   toggleMicrophone: () => Promise<void>
   hasSrflx: Readonly<Ref<boolean | null>>
   selectedPair: Readonly<Ref<SelectedIcePair | null>>
-  createOffer: (mode: DirectIceMode) => Promise<void>
-  acceptOffer: (text: string, mode: DirectIceMode) => Promise<void>
+  createOffer: (mode: DirectIceMode, stunUrl: DirectStunUrl) => Promise<void>
+  acceptOffer: (text: string, mode: DirectIceMode, stunUrl: DirectStunUrl) => Promise<void>
   refreshSelectedPair: () => void
 }
 
@@ -165,11 +172,12 @@ export function useDirectCall(): DirectCallState {
     phase.value = 'failed'
   }
 
-  function createAttempt(callId: string, mode: DirectIceMode): Attempt {
+  function createAttempt(callId: string, mode: DirectIceMode, stunUrl: DirectStunUrl): Attempt {
     const pc = new RTCPeerConnection({
       iceTransportPolicy: 'all',
-      iceServers: mode === 'internet' ? [{ urls: DIRECT_STUN_URL }] : []
+      iceServers: mode === 'internet' ? [{ urls: stunUrl }] : []
     })
+
     const attempt: Attempt = { pc, callId, mode, abort: new AbortController() }
     current = attempt
 
@@ -335,12 +343,12 @@ export function useDirectCall(): DirectCallState {
     return true
   }
 
-  async function createOffer(mode: DirectIceMode): Promise<void> {
+  async function createOffer(mode: DirectIceMode, stunUrl: DirectStunUrl): Promise<void> {
     stop()
     phase.value = 'gathering'
     let attempt: Attempt | undefined
     try {
-      attempt = createAttempt(crypto.randomUUID(), mode)
+      attempt = createAttempt(crypto.randomUUID(), mode, stunUrl)
       const { pc } = attempt
       attempt.sender = pc.addTransceiver('audio', { direction: 'sendrecv' }).sender
       const offer = await pc.createOffer()
@@ -352,7 +360,11 @@ export function useDirectCall(): DirectCallState {
     }
   }
 
-  async function acceptOffer(text: string, mode: DirectIceMode): Promise<void> {
+  async function acceptOffer(
+    text: string,
+    mode: DirectIceMode,
+    stunUrl: DirectStunUrl
+  ): Promise<void> {
     if (phase.value !== 'idle' && phase.value !== 'failed') return
     let block: Block
     try {
@@ -366,7 +378,7 @@ export function useDirectCall(): DirectCallState {
     phase.value = 'gathering'
     let attempt: Attempt | undefined
     try {
-      attempt = createAttempt(block.callId, mode)
+      attempt = createAttempt(block.callId, mode, stunUrl)
       const { pc } = attempt
       try {
         await pc.setRemoteDescription({ type: 'offer', sdp: block.sdp })
