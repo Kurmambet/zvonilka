@@ -41,7 +41,7 @@ function parseBlock(text: string, expected: Block['type']): Block {
     throw new Error('Неверный блок.')
   }
 
-  return { version, type, callId, sdp }
+  return { version, type: expected, callId, sdp }
 }
 
 function waitForGathering(pc: RTCPeerConnection, signal: AbortSignal): Promise<void> {
