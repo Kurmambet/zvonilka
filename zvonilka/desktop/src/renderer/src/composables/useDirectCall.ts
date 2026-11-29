@@ -181,38 +181,6 @@ export function useDirectCall(): DirectCallState {
     const attempt: Attempt = { pc, callId, mode, abort: new AbortController() }
     current = attempt
 
-    if (mode === 'internet') {
-      const startedAt = performance.now()
-      const options = { signal: attempt.abort.signal }
-      const elapsed = (): number => Math.round(performance.now() - startedAt)
-
-      pc.addEventListener(
-        'icegatheringstatechange',
-        () => {
-          console.debug('[DirectCall ICE]', elapsed(), 'ms', pc.iceGatheringState)
-        },
-        options
-      )
-
-      pc.addEventListener(
-        'icecandidate',
-        ({ candidate }) => {
-          if (candidate?.type) {
-            console.debug('[DirectCall ICE]', elapsed(), 'ms', 'candidate:', candidate.type)
-          }
-        },
-        options
-      )
-
-      pc.addEventListener(
-        'icecandidateerror',
-        ({ errorCode }) => {
-          console.debug('[DirectCall ICE]', elapsed(), 'ms', 'error:', errorCode)
-        },
-        options
-      )
-    }
-
     pc.addEventListener('connectionstatechange', () => updateConnection(attempt), {
       signal: attempt.abort.signal
     })

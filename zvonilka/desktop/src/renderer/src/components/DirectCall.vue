@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import {
   DIRECT_STUN_SERVERS,
   useDirectCall,
   type DirectIceMode,
   type DirectStunUrl
 } from '../composables/useDirectCall'
-
+import { probeDirectStun, type StunProbeResult } from '../composables/probeDirectStun'
 const stunUrl = ref<DirectStunUrl>(DIRECT_STUN_SERVERS[0].url)
 
 const iceMode = ref<DirectIceMode>('lan')
@@ -56,6 +56,70 @@ const status = computed(() => {
 
 const player = ref<HTMLAudioElement | null>(null)
 const playbackBlocked = ref(false)
+
+const probing = ref(false)
+const probeResults = ref<Partial<Record<DirectStunUrl, StunProbeResult | 'checking'>>>({})
+let probeRun: AbortController | undefined
+
+function cancelStunProbes(): void {
+  const run = probeRun
+  probeRun = undefined
+  run?.abort()
+  probing.value = false
+
+  for (const { url } of DIRECT_STUN_SERVERS) {
+    if (probeResults.value[url] === 'checking') delete probeResults.value[url]
+  }
+}
+
+async function checkStunServers(): Promise<void> {
+  if (!canStart.value || iceMode.value !== 'internet' || probeRun) return
+
+  const run = new AbortController()
+  probeRun = run
+  probing.value = true
+  probeResults.value = {}
+
+  try {
+    for (const { url } of DIRECT_STUN_SERVERS) {
+      if (run.signal.aborted) break
+      probeResults.value[url] = 'checking'
+
+      const result = await probeDirectStun(url, run.signal)
+      if (probeRun !== run) return
+      probeResults.value[url] = result
+    }
+  } finally {
+    if (probeRun === run) {
+      probeRun = undefined
+      probing.value = false
+    }
+  }
+}
+
+function stunStatus(url: DirectStunUrl): string {
+  const result = probeResults.value[url]
+  if (result === 'checking') return 'проверяем…'
+
+  switch (result?.state) {
+    case 'available':
+      return `доступен · ${result.elapsedMs} мс до srflx`
+    case 'no-srflx':
+      return result.errorCode ? `нет srflx · ICE ${result.errorCode}` : 'нет srflx'
+    case 'timeout':
+      return 'нет srflx за 4 с'
+    case 'error':
+      return 'ошибка проверки'
+    default:
+      return 'не проверен'
+  }
+}
+
+watch(iceMode, (mode) => {
+  if (mode === 'lan') cancelStunProbes()
+})
+
+onBeforeUnmount(cancelStunProbes)
 
 async function playRemote(): Promise<void> {
   const element = player.value
@@ -117,14 +181,19 @@ async function copyBlock(): Promise<void> {
     </p>
 
     <template v-if="canStart">
-      <label v-if="iceMode === 'internet'">
-        STUN-сервер
-        <select v-model="stunUrl">
-          <option v-for="server in DIRECT_STUN_SERVERS" :key="server.url" :value="server.url">
-            {{ server.label }}
-          </option>
-        </select>
-      </label>
+      <template v-if="iceMode === 'internet'">
+        <label>
+          STUN-сервер
+          <select v-model="stunUrl">
+            <option v-for="server in DIRECT_STUN_SERVERS" :key="server.url" :value="server.url">
+              {{ server.label }} — {{ stunStatus(server.url) }}
+            </option>
+          </select>
+        </label>
+
+        <button v-if="probing" type="button" @click="cancelStunProbes">Остановить проверку</button>
+        <button v-else type="button" @click="checkStunServers">Проверить STUN-серверы</button>
+      </template>
       <label>
         Режим соединения
         <select v-model="iceMode">
@@ -132,12 +201,14 @@ async function copyBlock(): Promise<void> {
           <option value="internet">Интернет — STUN, без TURN</option>
         </select>
       </label>
-      <button type="button" @click="createOffer(iceMode, stunUrl)">Создать приглашение</button>
+      <button type="button" :disabled="probing" @click="createOffer(iceMode, stunUrl)">
+        Создать приглашение
+      </button>
       <label for="direct-offer">Или вставьте приглашение</label>
       <textarea id="direct-offer" v-model="incoming" rows="3" spellcheck="false" />
       <button
         type="button"
-        :disabled="!incoming.trim()"
+        :disabled="probing || !incoming.trim()"
         @click="acceptOffer(incoming, iceMode, stunUrl)"
       >
         Принять приглашение
