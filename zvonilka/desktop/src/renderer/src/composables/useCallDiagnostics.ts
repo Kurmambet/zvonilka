@@ -294,7 +294,7 @@ const eventLabels: Record<string, string> = {
   'stats.read-failed': 'не удалось прочитать статистику'
 }
 
-type CallDiagnostics = {
+export type CallDiagnostics = {
   available: Ref<boolean>
   revision: Ref<number>
   graphLinks: () => readonly LinkDiagnostic[]

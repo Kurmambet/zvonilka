@@ -1,5 +1,11 @@
 import { onBeforeUnmount, ref, shallowRef, type Ref } from 'vue'
-import { readSelectedIcePair, type SelectedIcePair } from './useCallDiagnostics'
+import {
+  readSelectedIcePair,
+  useCallDiagnostics,
+  type CallDiagnostics,
+  type LinkDiagnostic,
+  type SelectedIcePair
+} from './useCallDiagnostics'
 
 export type DirectIceMode = 'lan' | 'internet'
 
@@ -7,6 +13,8 @@ export const DIRECT_STUN_SERVERS = [
   { label: 'Cloudflare - UDP 3478', url: 'stun:stun.cloudflare.com:3478' },
   { label: 'Twilio - UDP 3478', url: 'stun:global.stun.twilio.com:3478' },
   { label: 'STUN Protocol - UDP 3478', url: 'stun:stun.stunprotocol.org:3478' },
+  { label: 'Nextcloud - UDP 443', url: 'stun:stun.nextcloud.com:443' },
+  { label: 'Turnix - UDP 3478', url: 'stun:stun.turnix.io:3478' },
   { label: 'Google - UDP 19302', url: 'stun:stun.l.google.com:19302' },
   { label: 'Google 1 - UDP 19302', url: 'stun:stun1.l.google.com:19302' },
   { label: 'Google 2 - UDP 19302', url: 'stun:stun2.l.google.com:19302' }
@@ -23,6 +31,9 @@ type Block = {
 
 type Attempt = {
   pc: RTCPeerConnection
+  diagnostic: LinkDiagnostic
+  remote?: MediaStream
+  player?: HTMLAudioElement
   callId: string
   abort: AbortController
   checkTimer?: number
@@ -102,6 +113,11 @@ function waitForGathering(pc: RTCPeerConnection, signal: AbortSignal): Promise<v
   })
 }
 type DirectCallState = {
+  diagnostics: CallDiagnostics
+  reportEpoch: Readonly<Ref<number>>
+  formatDiagnostics: (kind: 'summary' | 'json') => string
+  readRouteReport: () => Promise<string>
+  sampleDiagnostics: (player: HTMLAudioElement | null, microphoneOn: () => boolean) => Promise<void>
   phase: Ref<Phase>
   error: Ref<string>
   outgoing: Ref<string>
@@ -129,11 +145,82 @@ export function useDirectCall(): DirectCallState {
   const hasSrflx = ref<boolean | null>(null)
   const selectedPair = ref<SelectedIcePair | null>(null)
   let current: Attempt | undefined
+  const diagnostics = useCallDiagnostics()
+  const reportEpoch = ref(0)
+  let report:
+    | {
+        mode: DirectIceMode
+        stun: DirectStunUrl | null
+        gathering: 'pending' | 'complete' | 'timeout'
+        srflx: boolean | null
+        lastPair: SelectedIcePair | null
+        outcome: 'active' | 'cancelled' | 'ended' | 'failed'
+        failure: string | null
+      }
+    | undefined
+
+  function beginReport(mode: DirectIceMode, stunUrl: DirectStunUrl): void {
+    diagnostics.reset()
+    reportEpoch.value++
+    report = {
+      mode,
+      stun: mode === 'internet' ? stunUrl : null,
+      gathering: 'pending',
+      srflx: null,
+      lastPair: null,
+      outcome: 'active',
+      failure: null
+    }
+    diagnostics.record('media.started', undefined, { mode })
+  }
+
+  function formatDiagnostics(kind: 'summary' | 'json'): string {
+    const media = diagnostics.format('Прямой звонок', kind)
+    if (!report) return media
+    if (kind === 'json') return JSON.stringify({ ...JSON.parse(media), direct: report })
+    const pair = report.lastPair
+    return [
+      `Режим: ${report.mode === 'lan' ? 'LAN' : 'Интернет'}`,
+      `STUN: ${report.stun ?? 'выключен'}`,
+      `Сбор ICE: ${report.gathering}`,
+      `Внешний кандидат: ${report.srflx === null ? 'нет данных' : report.srflx ? 'да' : 'нет'}`,
+      `Последняя выбранная пара: ${pair ? `${pair.local} ↔ ${pair.remote}` : 'нет данных'}`,
+      `Итог: ${report.failure ?? report.outcome}`,
+      '',
+      media
+    ].join('\n')
+  }
+
+  async function readRouteReport(): Promise<string> {
+    const attempt = current
+    if (attempt) {
+      const route = await diagnostics.routeNow(attempt.pc)
+      if (current === attempt) return route
+    }
+    const pair = report?.lastPair
+    return pair
+      ? `Последняя выбранная ICE-пара: ${pair.local} ↔ ${pair.remote}`
+      : 'Активного соединения и сохранённой ICE-пары нет.'
+  }
+
+  async function sampleDiagnostics(
+    player: HTMLAudioElement | null,
+    microphoneOn: () => boolean
+  ): Promise<void> {
+    const attempt = current
+    if (!attempt) return
+    attempt.player = player ?? undefined
+    await diagnostics.sample(attempt, () => current === attempt, microphoneOn)
+  }
 
   function stop(): void {
     const attempt = current
     current = undefined
     if (attempt) {
+      if (report?.outcome === 'active') {
+        report.outcome = attempt.everConnected ? 'ended' : 'cancelled'
+      }
+      diagnostics.closeLink(attempt)
       attempt.abort.abort()
       window.clearTimeout(attempt.checkTimer)
       window.clearTimeout(attempt.disconnectTimer)
@@ -150,6 +237,11 @@ export function useDirectCall(): DirectCallState {
   }
 
   function fail(message: string): void {
+    if (report) {
+      report.outcome = 'failed'
+      report.failure = message
+    }
+    diagnostics.record('direct.failed', current, { reason: message })
     stop()
     error.value = message
     phase.value = 'failed'
@@ -161,12 +253,25 @@ export function useDirectCall(): DirectCallState {
       iceServers: mode === 'internet' ? [{ urls: stunUrl }] : []
     })
 
-    const attempt: Attempt = { pc, callId, mode, abort: new AbortController() }
+    const attempt: Attempt = {
+      pc,
+      callId,
+      mode,
+      abort: new AbortController(),
+      diagnostic: diagnostics.createLink('Собеседник')
+    }
     current = attempt
 
-    pc.addEventListener('connectionstatechange', () => updateConnection(attempt), {
-      signal: attempt.abort.signal
-    })
+    diagnostics.observeIce(attempt, () => current === attempt)
+    pc.addEventListener(
+      'connectionstatechange',
+      () => {
+        if (current !== attempt) return
+        diagnostics.record('peer.connection-state', attempt, pc.connectionState)
+        updateConnection(attempt)
+      },
+      { signal: attempt.abort.signal }
+    )
     pc.addEventListener('iceconnectionstatechange', () => updateConnection(attempt), {
       signal: attempt.abort.signal
     })
@@ -175,7 +280,8 @@ export function useDirectCall(): DirectCallState {
       'track',
       ({ track }) => {
         if (current !== attempt || track.kind !== 'audio') return
-        remoteStream.value = new MediaStream([track])
+        attempt.remote = new MediaStream([track])
+        remoteStream.value = attempt.remote
       },
       { signal: attempt.abort.signal }
     )
@@ -251,6 +357,7 @@ export function useDirectCall(): DirectCallState {
       return
     }
     selectedPair.value = pair
+    if (report && pair) report.lastPair = pair
   }
 
   function refreshSelectedPair(): void {
@@ -261,11 +368,20 @@ export function useDirectCall(): DirectCallState {
     try {
       await waitForGathering(attempt.pc, attempt.abort.signal)
     } catch {
-      if (current === attempt) fail('Сбор ICE-кандидатов не завершился. Начните новую попытку.')
+      if (current === attempt) {
+        if (report) {
+          report.gathering = 'timeout'
+          if (attempt.mode === 'internet' && attempt.diagnostic.candidates.srflx) {
+            report.srflx = true
+          }
+        }
+        fail('Сбор ICE-кандидатов не завершился. Начните новую попытку.')
+      }
       return false
     }
     if (current !== attempt) return false
 
+    if (report) report.gathering = 'complete'
     const description = attempt.pc.localDescription
     if (description?.type !== type || !description.sdp) {
       fail('Не удалось подготовить локальный SDP.')
@@ -277,6 +393,7 @@ export function useDirectCall(): DirectCallState {
     }
     if (attempt.mode === 'internet') {
       hasSrflx.value = hasCandidateType(description.sdp, 'srflx')
+      if (report) report.srflx = hasSrflx.value
     }
     if (!/^a=candidate:/m.test(description.sdp)) {
       fail('Сбор завершился, но локальных ICE-кандидатов нет.')
@@ -296,6 +413,7 @@ export function useDirectCall(): DirectCallState {
 
   async function createOffer(mode: DirectIceMode, stunUrl: DirectStunUrl): Promise<void> {
     stop()
+    beginReport(mode, stunUrl)
     phase.value = 'gathering'
     let attempt: Attempt | undefined
     try {
@@ -326,6 +444,7 @@ export function useDirectCall(): DirectCallState {
     }
 
     stop()
+    beginReport(mode, stunUrl)
     phase.value = 'gathering'
     let attempt: Attempt | undefined
     try {
@@ -409,10 +528,18 @@ export function useDirectCall(): DirectCallState {
       return
     }
     await sender.replaceTrack(track)
+    if (current?.sender === sender) {
+      diagnostics.record('microphone.changed', current, { enabled: Boolean(track) })
+    }
   }
 
   onBeforeUnmount(stop)
   return {
+    diagnostics,
+    reportEpoch,
+    formatDiagnostics,
+    readRouteReport,
+    sampleDiagnostics,
     phase,
     error,
     outgoing,

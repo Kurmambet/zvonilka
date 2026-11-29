@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, onBeforeUnmount } from 'vue'
+import { computed, ref, watch, onBeforeUnmount, onMounted } from 'vue'
 import {
   DIRECT_STUN_SERVERS,
   useDirectCall,
@@ -7,6 +7,7 @@ import {
   type DirectStunUrl
 } from '../composables/useDirectCall'
 import { probeDirectStun, type StunProbeResult } from '../composables/probeDirectStun'
+import CallDiagnosticsPanel from './CallDiagnosticsPanel.vue'
 import SoundSettings from './SoundSettings.vue'
 import { useCallSound } from '../composables/useCallSound'
 
@@ -16,6 +17,11 @@ const iceMode = ref<DirectIceMode>('lan')
 const emit = defineEmits<{ back: [] }>()
 
 const {
+  diagnostics,
+  reportEpoch,
+  formatDiagnostics,
+  readRouteReport,
+  sampleDiagnostics,
   phase,
   error,
   outgoing,
@@ -32,6 +38,8 @@ const {
   refreshSelectedPair,
   replaceMicrophoneTrack
 } = useDirectCall()
+
+const diagnosticsAvailable = diagnostics.available
 
 const incoming = ref('')
 const copyNotice = ref('')
@@ -104,6 +112,20 @@ watch(
   },
   { flush: 'sync' }
 )
+
+function sampleCurrentCall(): void {
+  void sampleDiagnostics(player.value, () => microphone.value)
+}
+
+watch(phase, (value) => {
+  if (value === 'connected') sampleCurrentCall()
+})
+
+let diagnosticTimer = 0
+onMounted(() => {
+  diagnosticTimer = window.setInterval(sampleCurrentCall, 2000)
+})
+onBeforeUnmount(() => window.clearInterval(diagnosticTimer))
 
 const probing = ref(false)
 const probeResults = ref<Partial<Record<DirectStunUrl, StunProbeResult | 'checking'>>>({})
@@ -395,6 +417,13 @@ async function copyBlock(): Promise<void> {
     </section>
     <p v-if="copyNotice" role="status">{{ copyNotice }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <CallDiagnosticsPanel
+      v-if="diagnosticsAvailable"
+      :key="reportEpoch"
+      :diagnostics="diagnostics"
+      :format-report="formatDiagnostics"
+      :read-route="readRouteReport"
+    />
   </main>
 </template>
 
