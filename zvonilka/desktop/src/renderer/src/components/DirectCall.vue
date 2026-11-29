@@ -174,13 +174,27 @@ async function copyBlock(): Promise<void> {
 </script>
 
 <template>
-  <main class="direct-call" aria-labelledby="direct-call-title">
-    <h1 id="direct-call-title">Без сервера Zvonilka</h1>
-    <p>
-      В LAN STUN выключен. В интернете используется выбранный STUN. TURN выключен в обоих режимах.
-    </p>
+  <main class="panel panel--workspace direct-call" aria-labelledby="direct-call-title">
+    <header class="call-header">
+      <div>
+        <h1 id="direct-call-title">Без сервера Zvonilka</h1>
+        <p v-if="status" role="status">{{ status }}</p>
+        <p v-else class="route-label">Звонок один на один без аккаунта и комнаты</p>
+      </div>
 
-    <template v-if="canStart">
+      <div class="call-header-actions">
+        <button v-if="!canStart" class="disconnect call-disconnect" type="button" @click="reset">
+          {{
+            phase === 'connected' || phase === 'disconnected'
+              ? 'Завершить звонок'
+              : 'Отменить попытку'
+          }}
+        </button>
+        <button type="button" @click="emit('back')">Назад ко входу</button>
+      </div>
+    </header>
+
+    <section v-if="canStart" class="room-card" aria-label="Подготовка звонка">
       <template v-if="iceMode === 'internet'">
         <label>
           STUN-сервер
@@ -201,7 +215,12 @@ async function copyBlock(): Promise<void> {
           <option value="internet">Интернет — STUN, без TURN</option>
         </select>
       </label>
-      <button type="button" :disabled="probing" @click="createOffer(iceMode, stunUrl)">
+      <button
+        type="button"
+        class="primary"
+        :disabled="probing"
+        @click="createOffer(iceMode, stunUrl)"
+      >
         Создать приглашение
       </button>
       <label for="direct-offer">Или вставьте приглашение</label>
@@ -213,9 +232,13 @@ async function copyBlock(): Promise<void> {
       >
         Принять приглашение
       </button>
-    </template>
+    </section>
 
-    <template v-if="outgoing">
+    <section
+      v-if="outgoing && phase !== 'connected' && phase !== 'disconnected'"
+      class="room-card"
+      aria-label="Исходящий блок звонка"
+    >
       <label for="direct-outgoing">{{ outgoingType === 'offer' ? 'Приглашение' : 'Ответ' }}</label>
       <textarea id="direct-outgoing" :value="outgoing" readonly rows="3" spellcheck="false" />
       <button type="button" @click="copyBlock">Копировать блок</button>
@@ -226,9 +249,10 @@ async function copyBlock(): Promise<void> {
       >
         Ответ отправлен вручную
       </button>
-    </template>
+      <p v-if="copyNotice" role="status">{{ copyNotice }}</p>
+    </section>
 
-    <template v-if="waitingForAnswer">
+    <section v-if="waitingForAnswer" class="room-card" aria-label="Ответ собеседника">
       <label for="direct-answer">Вставьте ответ</label>
       <textarea
         id="direct-answer"
@@ -239,12 +263,14 @@ async function copyBlock(): Promise<void> {
       />
       <button
         type="button"
+        class="primary"
         :disabled="applyingAnswer || !incoming.trim()"
         @click="applyAnswer(incoming)"
       >
         Применить ответ
       </button>
-    </template>
+    </section>
+
     <audio ref="player"></audio>
     <button v-if="playbackBlocked" type="button" @click="playRemote">
       Включить звук собеседника
@@ -259,43 +285,66 @@ async function copyBlock(): Promise<void> {
     >
       {{ microphoneOn ? 'Выключить микрофон' : 'Включить микрофон' }}
     </button>
+    <section
+      v-if="phase === 'connected' || phase === 'disconnected'"
+      class="room-card"
+      aria-label="Управление звуком"
+    >
+      <h3>Звук</h3>
+      <p v-if="microphoneError" role="alert">{{ microphoneError }}</p>
+    </section>
 
-    <p v-if="microphoneError" role="alert">{{ microphoneError }}</p>
-    <p v-if="status" role="status">{{ status }}</p>
-    <p v-if="hasSrflx !== null" role="status">
-      {{
-        hasSrflx ? 'Внешний кандидат STUN получен (srflx).' : 'Внешний кандидат STUN не получен.'
-      }}
-    </p>
+    <section
+      v-if="hasSrflx !== null || phase === 'connected'"
+      class="room-card"
+      aria-labelledby="direct-route-title"
+    >
+      <h3 id="direct-route-title">Маршрут звонка</h3>
 
-    <template v-if="phase === 'connected'">
-      <p v-if="selectedPair" role="status">
-        Выбранная ICE-пара: {{ selectedPair.local }} ↔ {{ selectedPair.remote }}.
+      <p v-if="hasSrflx !== null" role="status">
+        {{
+          hasSrflx ? 'Внешний кандидат STUN получен (srflx).' : 'Внешний кандидат STUN не получен.'
+        }}
       </p>
-      <p v-else role="status">Типы выбранной ICE-пары пока недоступны.</p>
-      <button type="button" @click="refreshSelectedPair">Обновить ICE-пару</button>
-    </template>
-    <p v-if="copyNotice" role="status">{{ copyNotice }}</p>
-    <p v-if="error" role="alert">{{ error }}</p>
 
-    <button v-if="phase !== 'idle'" type="button" @click="reset">
-      {{ phase === 'connected' ? 'Завершить' : 'Сбросить попытку' }}
-    </button>
-    <button type="button" @click="emit('back')">Назад ко входу</button>
+      <template v-if="phase === 'connected'">
+        <p v-if="selectedPair" role="status">
+          Выбранная ICE-пара: {{ selectedPair.local }} ↔ {{ selectedPair.remote }}.
+        </p>
+        <p v-else role="status">Типы выбранной ICE-пары пока недоступны.</p>
+        <button type="button" @click="refreshSelectedPair">Обновить ICE-пару</button>
+      </template>
+    </section>
+
+    <p v-if="error" class="error" role="alert">{{ error }}</p>
   </main>
 </template>
+
+<style scoped src="../App.css"></style>
+<style scoped src="./RoomsPanel.css"></style>
 
 <style scoped>
 .direct-call {
   display: grid;
-  gap: 0.75rem;
-  width: min(25rem, calc(100vw - 2rem));
-  padding: 1.5rem;
-  border-radius: 0.75rem;
-  background: var(--color-background-soft);
+  gap: 0.875rem;
 }
 
-button {
-  justify-self: start;
+.direct-call textarea {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--ev-c-gray-1);
+  border-radius: 0.5rem;
+  background: var(--color-background-soft);
+  color: var(--color-text);
+  color-scheme: dark;
+  font: inherit;
+  user-select: text;
+}
+
+.direct-call textarea:focus-visible {
+  outline: 1px solid #9baec2;
+  outline-offset: -1px;
 }
 </style>
