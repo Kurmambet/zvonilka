@@ -26,7 +26,7 @@ npm run dev
 ```bash
 # For windows
 npm run build:win
-npm run build:linux -- --publish never
+npm run build:win -- --publish never
 
 # For macOS
 npm run build:mac

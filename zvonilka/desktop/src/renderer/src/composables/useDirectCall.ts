@@ -44,7 +44,7 @@ type Attempt = {
 }
 
 const MAX_BLOCK_BYTES = 64 * 1024
-const GATHER_TIMEOUT_MS = 15_000
+const GATHER_TIMEOUT_MS = 60_000
 const CHECK_TIMEOUT_MS = 20_000
 const DISCONNECT_GRACE_MS = 5_000
 
