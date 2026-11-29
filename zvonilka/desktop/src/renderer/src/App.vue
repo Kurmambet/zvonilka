@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import type { LoginError, Profile, RegisterError } from '../../shared/auth'
 import RoomsPanel from './components/RoomsPanel.vue'
+import DirectCall from './components/DirectCall.vue'
 import type { ServerProfileId, ServerProbeResult } from '../../shared/server'
 
 const loginProfile = ref<ServerProfileId>('local')
@@ -35,6 +36,15 @@ const messages: Record<LoginError, string> = {
   api_unavailable: 'API недоступен. Проверьте, что backend запущен, и попробуйте снова.',
   profile_failed: 'Не удалось получить профиль после входа. Попробуйте войти снова.',
   unexpected: 'Не удалось выполнить вход. Попробуйте снова.'
+}
+
+const directCallOpen = ref(false)
+
+function openDirectCall(): void {
+  if (pending.value || profile.value) return
+  password.value = ''
+  passwordConfirmation.value = ''
+  directCallOpen.value = true
 }
 
 async function checkServer(id: ServerProfileId): Promise<void> {
@@ -164,7 +174,9 @@ async function logout(): Promise<void> {
 </script>
 
 <template>
-  <main class="panel" :class="{ 'panel--workspace': profile }">
+  <DirectCall v-if="directCallOpen" @back="directCallOpen = false" />
+
+  <main v-else class="panel" :class="{ 'panel--workspace': profile }">
     <header class="panel-topbar">
       <h1>ZVonilka</h1>
 
@@ -275,7 +287,9 @@ async function logout(): Promise<void> {
           {{ registering ? 'Назад ко входу' : 'Зарегистрироваться' }}
         </button>
       </form>
-
+      <button type="button" :disabled="pending" @click="openDirectCall">
+        Без сервера Zvonilka
+      </button>
       <p v-if="notice" role="status">{{ notice }}</p>
     </template>
 
