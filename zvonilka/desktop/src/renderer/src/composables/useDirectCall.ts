@@ -5,6 +5,12 @@ import {
   DEFAULT_HIGH_PASS_HZ,
   type MicrophonePath
 } from '../audio/microphonePipeline'
+import { readSelectedIcePair, type SelectedIcePair } from './useCallDiagnostics'
+
+export type DirectIceMode = 'lan' | 'internet'
+
+// const DIRECT_STUN_URL = 'stun:stun.l.google.com:19302'
+const DIRECT_STUN_URL = 'stun:stun.cloudflare.com:3478'
 
 type Phase = 'idle' | 'gathering' | 'waiting' | 'checking' | 'connected' | 'disconnected' | 'failed'
 type Block = {
@@ -23,12 +29,21 @@ type Attempt = {
   microphonePath?: MicrophonePath
   disconnectTimer?: number
   everConnected?: boolean
+  mode: DirectIceMode
 }
 
 const MAX_BLOCK_BYTES = 64 * 1024
-const GATHER_TIMEOUT_MS = 10_000
+const GATHER_TIMEOUT_MS = 30_000
 const CHECK_TIMEOUT_MS = 20_000
 const DISCONNECT_GRACE_MS = 5_000
+
+function hasCandidateType(sdp: string, type: 'srflx' | 'relay'): boolean {
+  return sdp.split(/\r?\n/).some((line) => {
+    if (!line.startsWith('a=candidate:')) return false
+    const fields = line.trimEnd().split(/\s+/)
+    return fields[6] === 'typ' && fields[7] === type
+  })
+}
 
 function parseBlock(text: string, expected: Block['type']): Block {
   if (text.length > MAX_BLOCK_BYTES || new TextEncoder().encode(text).length > MAX_BLOCK_BYTES) {
@@ -50,6 +65,10 @@ function parseBlock(text: string, expected: Block['type']): Block {
     !sdp.startsWith('v=0')
   ) {
     throw new Error('Неверный блок.')
+  }
+
+  if (hasCandidateType(sdp, 'relay')) {
+    throw new Error('TURN-кандидаты не поддерживаются.')
   }
 
   return { version, type: expected, callId, sdp }
@@ -88,8 +107,6 @@ type DirectCallState = {
   outgoing: Ref<string>
   outgoingType: Ref<Block['type'] | null>
   applyingAnswer: Ref<boolean>
-  createOffer: () => Promise<void>
-  acceptOffer: (text: string) => Promise<void>
   applyAnswer: (text: string) => Promise<void>
   answerCopied: () => void
   stop: () => void
@@ -98,6 +115,11 @@ type DirectCallState = {
   microphoneBusy: Ref<boolean>
   microphoneError: Ref<string>
   toggleMicrophone: () => Promise<void>
+  hasSrflx: Readonly<Ref<boolean | null>>
+  selectedPair: Readonly<Ref<SelectedIcePair | null>>
+  createOffer: (mode: DirectIceMode) => Promise<void>
+  acceptOffer: (text: string, mode: DirectIceMode) => Promise<void>
+  refreshSelectedPair: () => void
 }
 
 export function useDirectCall(): DirectCallState {
@@ -110,7 +132,8 @@ export function useDirectCall(): DirectCallState {
   const microphoneOn = ref(false)
   const microphoneBusy = ref(false)
   const microphoneError = ref('')
-
+  const hasSrflx = ref<boolean | null>(null)
+  const selectedPair = ref<SelectedIcePair | null>(null)
   let current: Attempt | undefined
 
   function stop(): void {
@@ -123,6 +146,8 @@ export function useDirectCall(): DirectCallState {
       attempt.pc.close()
       closeMicrophonePath(attempt.microphonePath)
     }
+    hasSrflx.value = null
+    selectedPair.value = null
     remoteStream.value = null
     microphoneOn.value = false
     microphoneBusy.value = false
@@ -140,10 +165,46 @@ export function useDirectCall(): DirectCallState {
     phase.value = 'failed'
   }
 
-  function createAttempt(callId: string): Attempt {
-    const pc = new RTCPeerConnection({ iceServers: [], iceTransportPolicy: 'all' })
-    const attempt: Attempt = { pc, callId, abort: new AbortController() }
+  function createAttempt(callId: string, mode: DirectIceMode): Attempt {
+    const pc = new RTCPeerConnection({
+      iceTransportPolicy: 'all',
+      iceServers: mode === 'internet' ? [{ urls: DIRECT_STUN_URL }] : []
+    })
+    const attempt: Attempt = { pc, callId, mode, abort: new AbortController() }
     current = attempt
+
+    if (mode === 'internet') {
+      const startedAt = performance.now()
+      const options = { signal: attempt.abort.signal }
+      const elapsed = (): number => Math.round(performance.now() - startedAt)
+
+      pc.addEventListener(
+        'icegatheringstatechange',
+        () => {
+          console.debug('[DirectCall ICE]', elapsed(), 'ms', pc.iceGatheringState)
+        },
+        options
+      )
+
+      pc.addEventListener(
+        'icecandidate',
+        ({ candidate }) => {
+          if (candidate?.type) {
+            console.debug('[DirectCall ICE]', elapsed(), 'ms', 'candidate:', candidate.type)
+          }
+        },
+        options
+      )
+
+      pc.addEventListener(
+        'icecandidateerror',
+        ({ errorCode }) => {
+          console.debug('[DirectCall ICE]', elapsed(), 'ms', 'error:', errorCode)
+        },
+        options
+      )
+    }
+
     pc.addEventListener('connectionstatechange', () => updateConnection(attempt), {
       signal: attempt.abort.signal
     })
@@ -183,12 +244,16 @@ export function useDirectCall(): DirectCallState {
       window.clearTimeout(attempt.disconnectTimer)
       attempt.disconnectTimer = undefined
       attempt.everConnected = true
-      phase.value = 'connected'
+      if (phase.value !== 'connected') {
+        phase.value = 'connected'
+        void inspectSelectedPair(attempt)
+      }
     } else if (
       attempt.everConnected &&
       (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected')
     ) {
       phase.value = 'disconnected'
+      selectedPair.value = null
       if (attempt.disconnectTimer !== undefined) return
       attempt.disconnectTimer = window.setTimeout(() => {
         if (current === attempt && phase.value === 'disconnected') {
@@ -213,6 +278,26 @@ export function useDirectCall(): DirectCallState {
     updateConnection(attempt)
   }
 
+  async function inspectSelectedPair(attempt: Attempt): Promise<void> {
+    let pair: SelectedIcePair | null
+    try {
+      pair = await readSelectedIcePair(attempt.pc)
+    } catch {
+      pair = null
+    }
+
+    if (current !== attempt || phase.value !== 'connected') return
+    if (pair?.local === 'relay' || pair?.remote === 'relay') {
+      fail('Выбрана пара с TURN. Попытка остановлена.')
+      return
+    }
+    selectedPair.value = pair
+  }
+
+  function refreshSelectedPair(): void {
+    if (current && phase.value === 'connected') void inspectSelectedPair(current)
+  }
+
   async function publish(attempt: Attempt, type: Block['type']): Promise<boolean> {
     try {
       await waitForGathering(attempt.pc, attempt.abort.signal)
@@ -226,6 +311,13 @@ export function useDirectCall(): DirectCallState {
     if (description?.type !== type || !description.sdp) {
       fail('Не удалось подготовить локальный SDP.')
       return false
+    }
+    if (hasCandidateType(description.sdp, 'relay')) {
+      fail('Обнаружен TURN-кандидат. Попытка остановлена.')
+      return false
+    }
+    if (attempt.mode === 'internet') {
+      hasSrflx.value = hasCandidateType(description.sdp, 'srflx')
     }
     if (!/^a=candidate:/m.test(description.sdp)) {
       fail('Сбор завершился, но локальных ICE-кандидатов нет.')
@@ -243,12 +335,12 @@ export function useDirectCall(): DirectCallState {
     return true
   }
 
-  async function createOffer(): Promise<void> {
+  async function createOffer(mode: DirectIceMode): Promise<void> {
     stop()
     phase.value = 'gathering'
     let attempt: Attempt | undefined
     try {
-      attempt = createAttempt(crypto.randomUUID())
+      attempt = createAttempt(crypto.randomUUID(), mode)
       const { pc } = attempt
       attempt.sender = pc.addTransceiver('audio', { direction: 'sendrecv' }).sender
       const offer = await pc.createOffer()
@@ -260,7 +352,7 @@ export function useDirectCall(): DirectCallState {
     }
   }
 
-  async function acceptOffer(text: string): Promise<void> {
+  async function acceptOffer(text: string, mode: DirectIceMode): Promise<void> {
     if (phase.value !== 'idle' && phase.value !== 'failed') return
     let block: Block
     try {
@@ -274,7 +366,7 @@ export function useDirectCall(): DirectCallState {
     phase.value = 'gathering'
     let attempt: Attempt | undefined
     try {
-      attempt = createAttempt(block.callId)
+      attempt = createAttempt(block.callId, mode)
       const { pc } = attempt
       try {
         await pc.setRemoteDescription({ type: 'offer', sdp: block.sdp })
@@ -420,6 +512,9 @@ export function useDirectCall(): DirectCallState {
     microphoneOn,
     microphoneBusy,
     microphoneError,
-    toggleMicrophone
+    toggleMicrophone,
+    hasSrflx,
+    selectedPair,
+    refreshSelectedPair
   }
 }

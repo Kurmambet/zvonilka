@@ -135,6 +135,14 @@ function trackState(track: MediaStreamTrack | null | undefined): TrackState | nu
   return track ? { state: track.readyState, enabled: track.enabled, muted: track.muted } : null
 }
 
+export type SelectedIcePair = { local: string; remote: string }
+
+export async function readSelectedIcePair(pc: RTCPeerConnection): Promise<SelectedIcePair | null> {
+  const { route } = readRoute(await pc.getStats())
+  if (!route?.local || !route.remote) return null
+  return { local: route.local, remote: route.remote }
+}
+
 function readRoute(stats: RTCStatsReport): {
   pairId: string | undefined
   route: Route | null

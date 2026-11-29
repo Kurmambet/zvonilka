@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { useDirectCall } from '../composables/useDirectCall'
+import { useDirectCall, type DirectIceMode } from '../composables/useDirectCall'
 
+const iceMode = ref<DirectIceMode>('lan')
 const emit = defineEmits<{ back: [] }>()
 
 const {
@@ -19,7 +20,10 @@ const {
   microphoneOn,
   microphoneBusy,
   microphoneError,
-  toggleMicrophone
+  toggleMicrophone,
+  hasSrflx,
+  selectedPair,
+  refreshSelectedPair
 } = useDirectCall()
 
 const incoming = ref('')
@@ -104,10 +108,17 @@ async function copyBlock(): Promise<void> {
     <p>LAN-проверка: STUN и TURN выключены. Микрофон включается отдельной кнопкой.</p>
 
     <template v-if="canStart">
-      <button type="button" @click="createOffer">Создать приглашение</button>
+      <label>
+        Режим соединения
+        <select v-model="iceMode">
+          <option value="lan">LAN — без STUN и TURN</option>
+          <option value="internet">Интернет — STUN, без TURN</option>
+        </select>
+      </label>
+      <button type="button" @click="createOffer(iceMode)">Создать приглашение</button>
       <label for="direct-offer">Или вставьте приглашение</label>
       <textarea id="direct-offer" v-model="incoming" rows="3" spellcheck="false" />
-      <button type="button" :disabled="!incoming.trim()" @click="acceptOffer(incoming)">
+      <button type="button" :disabled="!incoming.trim()" @click="acceptOffer(incoming, iceMode)">
         Принять приглашение
       </button>
     </template>
@@ -159,6 +170,19 @@ async function copyBlock(): Promise<void> {
 
     <p v-if="microphoneError" role="alert">{{ microphoneError }}</p>
     <p v-if="status" role="status">{{ status }}</p>
+    <p v-if="hasSrflx !== null" role="status">
+      {{
+        hasSrflx ? 'Внешний кандидат STUN получен (srflx).' : 'Внешний кандидат STUN не получен.'
+      }}
+    </p>
+
+    <template v-if="phase === 'connected'">
+      <p v-if="selectedPair" role="status">
+        Выбранная ICE-пара: {{ selectedPair.local }} ↔ {{ selectedPair.remote }}.
+      </p>
+      <p v-else role="status">Типы выбранной ICE-пары пока недоступны.</p>
+      <button type="button" @click="refreshSelectedPair">Обновить ICE-пару</button>
+    </template>
     <p v-if="copyNotice" role="status">{{ copyNotice }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
 
