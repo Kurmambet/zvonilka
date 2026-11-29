@@ -1,0 +1,63 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Zvonilka · разбор звонка</title><style>
+:root{color-scheme:dark}body{font:16px system-ui;margin:24px auto;padding:0 16px;max-width:1200px;background:#181b21;color:#eee}section,details{background:#222730;padding:14px;margin:12px 0;border-radius:10px}svg{width:100%;display:block;height:170px}svg text{fill:#ccc;font:12px system-ui}pre{white-space:pre-wrap;overflow-wrap:anywhere}label{display:block;margin:10px 0}input{max-width:100%}.legend{display:flex;flex-wrap:wrap;gap:12px}output{display:block;min-height:1.5em}
+</style><h1>Разбор звонка Zvonilka</h1><p>Файлы читаются локально. Загружайте экспорт с обеих сторон, если нужно сравнить передачу и приём.</p>
+<label>Клиентские отчёты JSON <input id="clients" type="file" multiple accept=".json,application/json,text/plain"></label><label>Серверный лог <input id="server" type="file"></label><label>Текстовая сводка (справочно) <input id="summary" type="file"></label><section><h2>Вставить из буфера</h2>
+<label>JSON первого клиента <textarea id="paste-a" rows="3"></textarea></label>
+<label>JSON второго клиента (необязательно) <textarea id="paste-b" rows="3"></textarea></label>
+<label>Серверный лог (необязательно) <textarea id="paste-server" rows="3"></textarea></label>
+<label>Текстовая сводка (необязательно) <textarea id="paste-summary" rows="3"></textarea></label>
+<button id="paste-run" type="button">Построить графики</button></section>
+<style>textarea{display:block;box-sizing:border-box;width:100%;margin-top:4px;font:inherit}</style><p id="status" role="status"></p><main id="charts"></main><details><summary>События</summary><pre id="events"></pre></details><details><summary>Текстовая сводка</summary><pre id="plain"></pre></details>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), fmt=t=>new Date(t).toISOString(), num=Number.isFinite;
+const palette=['#8cc6ff','#ffba79','#8fe2ab','#e3a6ff','#fff18b','#ff8c9b'];
+const element=(tag,text,parent)=>{const e=document.createElement(tag);e.textContent=text;parent.append(e);return e};
+const svg=(tag,attrs,parent)=>{const e=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);parent.append(e);return e};
+let reports=[], logs=[], serverBad=0, errors=[];
+$('clients').onchange=async e=>{const files=[...e.target.files];reports=[];errors=[];for(const file of files){try{const a=JSON.parse(await file.text());if(a?.format!=='zvonilka-media-diagnostics-v2'||!Array.isArray(a.links))throw Error('ожидается отчёт v2');reports.push(a)}catch(err){errors.push(file.name+': '+err.message)}}render()};
+$('server').onchange=async e=>{logs=[];serverBad=0;try{for(const line of (await e.target.files[0]?.text()??'').split(/\r?\n/)){if(!line.trim())continue;try{const item=JSON.parse(line.slice(line.indexOf('{')<0?line.length:line.indexOf('{')));if(item&&typeof item==='object')logs.push(item);else serverBad++}catch{serverBad++}}render()}catch(err){$('status').textContent=err.message}};
+$('summary').onchange=async e=>{$('plain').textContent=await e.target.files[0]?.text()??''};
+function render(){const root=$('charts');root.replaceChildren();const metrics=[[],[],[],[]], marks=[], eventList=[], ids=new Set(), allTimes=[];let tracks=0;
+for(const r of reports){const author=r.author??'Клиент';for(const w of Array.isArray(r.websocket)?r.websocket:[]){if(w?.generation)ids.add(w.generation)}
+for(const ev of [...(Array.isArray(r.events)?r.events:[]),...(Array.isArray(r.websocket)?r.websocket:[])]){const t=Date.parse(ev?.at);if(!num(t)||ev.event==='media.state-changed')continue;const label=author+' · '+ev.event+(ev.generation?' · '+ev.generation:'')+(ev.event==='microphone.changed'?' · '+(ev.detail?.enabled?'вкл.':'выкл.'):'');eventList.push({t,label});if(['microphone.changed','ice.selected-pair-changed','ws.joined','peer.closed'].includes(ev.event))marks.push({t,label,server:false})}
+for(const link of r.links){const samples=(Array.isArray(link?.samples)?link.samples:[]).filter(s=>num(Date.parse(s?.at))).sort((a,b)=>Date.parse(a.at)-Date.parse(b.at));if(!samples.length)continue;const name=author+' → '+(link.name??link.id??'собеседник');const colors=[palette[(tracks*2)%palette.length],palette[(tracks*2+1)%palette.length]];tracks++;
+for(const [metric,dir,label,color] of [[0,'in','приём',colors[0]],[0,'out','передача',colors[1]],[1,'in','RTT',colors[0]],[2,'in','джиттер',colors[0]],[3,'in','потери',colors[0]]]){const points=samples.map((sample,i)=>{const t=Date.parse(sample.at);const pick=s=>(Array.isArray(s?.audio)?s.audio:[]).filter(x=>x?.direction===dir);const rows=pick(sample), old=pick(samples[i-1]);const row=rows.length===1?rows[0]:null,before=old.length===1?old[0]:null;const same=row&&before&&row.stream===before.stream;let y=null;if(metric===1)y=sample.rttMs;if(metric===2)y=row?.jitterMs;if(metric===3&&same&&num(row.lost)&&num(before.lost))y=Math.max(0,row.lost-before.lost);if(metric===0){if(row&&Object.hasOwn(row,'bitrateKbps'))y=row.bitrateKbps;else if(same&&num(row.bytes)&&num(before.bytes)&&row.bytes>=before.bytes){const dt=t-Date.parse(samples[i-1].at);if(dt>0)y=(row.bytes-before.bytes)*8/dt}}return {t,y:num(y)?y:null,stream:metric===1?null:row?.stream,codec:row?.codec?.mimeType}});metrics[metric].push({name:name+' · '+label,color,points});allTimes.push(...points.map(p=>p.t))}}}
+let matched=0;for(const l of logs){if(!ids.has(l.generation))continue;const t=Date.parse(l.time??l.at);if(!num(t))continue;matched++;const label='Сервер · '+(l.event??'событие')+' · '+l.generation;eventList.push({t,label});marks.push({t,label,server:true})}
+$('status').textContent=`Отчётов: ${reports.length} · соединений с замерами: ${tracks} · серверных событий по generation: ${matched}/${logs.length}`+(serverBad?' · пропущено строк лога: '+serverBad:'')+(errors.length?' · '+errors.join(' / '):'');$('events').textContent=eventList.sort((a,b)=>a.t-b.t).map(x=>fmt(x.t)+' — '+x.label).join('\n');if(!allTimes.length){element('p','Загрузите полный JSON со списком links и замерами.',root);return}
+const start=Math.min(...allTimes), end=Math.max(start+1,...allTimes);element('p',`UTC: ${fmt(start)} — ${fmt(end)}. Вертикальный пунктир: события клиента; фиолетовый — сервер. Часы не выравниваются автоматически.`,root);
+['Битрейт RTP, кбит/с','RTT, мс','Входящий джиттер, мс','Входящие потери, пак. за интервал'].forEach((title,i)=>chart(root,title,metrics[i],marks,start,end));}
+function chart(root,title,series,marks,start,end){const box=element('section','',root);element('h2',title,box);const legend=element('div','',box);legend.className='legend';for(const s of series)element('span',s.name,legend).style.color=s.color;const readout=element('output','Наведите на точку для деталей.',box);const el=svg('svg',{viewBox:'0 0 960 170',preserveAspectRatio:'none',role:'img','aria-label':title},box);const max=Math.ceil(Math.max(1,...series.flatMap(s=>s.points.map(p=>p.y??0))));const x=t=>64+876*(t-start)/(end-start), y=v=>137-118*v/max;
+for(const v of [...new Set([0,Math.round(max/2),max])]){svg('path',{d:`M64 ${y(v)}H940`,stroke:'#495463'},el);svg('text',{x:57,y:y(v)+4,'text-anchor':'end'},el).textContent=String(v)}
+for(let i=0;i<=4;i++){const t=start+i*(end-start)/4;svg('text',{x:x(t),y:158,'text-anchor':i===0?'start':i===4?'end':'middle'},el).textContent=fmt(t).slice(11,19)}
+for(const m of marks){if(m.t<start||m.t>end)continue;const p=svg('path',{d:`M${x(m.t)} 15V137`,stroke:m.server?'#d6a3ff':'#8592a2','stroke-dasharray':'3 4'},el);svg('title',{},p).textContent=fmt(m.t)+' · '+m.label}
+for(const s of series){let prev=null;for(const p of s.points){if(p.y===null){prev=null;continue}if(prev&&prev.stream===p.stream)svg('path',{d:`M${x(prev.t)} ${y(prev.y)}L${x(p.t)} ${y(p.y)}`,stroke:s.color,fill:'none','stroke-width':1.5},el);const dot=svg('circle',{cx:x(p.t),cy:y(p.y),r:3,fill:s.color},el);const text=fmt(p.t)+' · '+s.name+' · '+p.y.toFixed(2)+(p.codec?' · '+p.codec:'');svg('title',{},dot).textContent=text;dot.addEventListener('pointerenter',()=>{readout.textContent=text});prev=p}}
+}
+$('paste-run').onclick=()=>{
+  const next=[], problems=[], server=[];
+  let bad=0;
+  for(const [id,name] of [['paste-a','Клиент 1'],['paste-b','Клиент 2']]){
+    const value=$(id).value.trim(); if(!value)continue;
+    try{
+      const report=JSON.parse(value);
+      if(report?.format!=='zvonilka-media-diagnostics-v2'||!Array.isArray(report.links))throw Error('ожидается полный отчёт v2');
+      next.push(report);
+    }catch(err){problems.push(name+': '+err.message)}
+  }
+  if(problems.length||!next.length){$('status').textContent=problems.join(' · ')||'Вставьте хотя бы один клиентский JSON.';return}
+  for(const line of $('paste-server').value.split(/\r?\n/)){
+    if(!line.trim())continue;
+    const pos=line.indexOf('{');
+    try{
+      if(pos<0)throw Error();
+      const row=JSON.parse(line.slice(pos));
+      if(!row||Array.isArray(row)||typeof row!=='object')throw Error();
+      server.push(row);
+    }catch{bad++}
+  }
+  reports=next; logs=server; serverBad=bad; errors=[];
+  $('plain').textContent=$('paste-summary').value;
+  render();
+};
+render();
+</script></html>

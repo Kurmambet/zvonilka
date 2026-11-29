@@ -64,6 +64,51 @@ export type LinkDiagnostic = {
   samples: MediaSample[]
 }
 
+const CONTEXT_MS = 10_000
+const HISTORY_MS = 600_000
+const MAX_EPISODES = 64
+const MAX_EPISODE_SAMPLES = 320
+
+type EpisodeKind = 'rtt' | 'loss' | 'connection'
+type Loss = { lost: number; expected: number; percent: number }
+type Episode = {
+  peer: string
+  name: string
+  kind: EpisodeKind
+  start: number
+  end: number | null
+  outcome: 'recovered' | 'closed' | 'last-spike' | null
+  baselineMs: number | null
+  peakMs: number | null
+  peakLoss: Loss | null
+  samples: MediaSample[]
+  events: DiagnosticEvent[]
+  samplesDropped: number
+  eventsDropped: number
+}
+
+function intervalLoss(previous: MediaSample | undefined, current: MediaSample): Loss | null {
+  const a = previous?.audio.filter((row) => row.direction === 'in') ?? []
+  const b = current.audio.filter((row) => row.direction === 'in')
+  if (a.length !== 1 || b.length !== 1) return null
+  const [before] = a
+  const [after] = b
+  if (
+    before.stream !== after.stream ||
+    before.packets === null ||
+    after.packets === null ||
+    before.lost === null ||
+    after.lost === null
+  )
+    return null
+  const received = after.packets - before.packets
+  const lost = after.lost - before.lost
+  const expected = received + lost
+  return received >= 0 && lost >= 0 && expected > 0
+    ? { lost, expected, percent: (100 * lost) / expected }
+    : null
+}
+
 type DiagnosticSource = {
   pc: RTCPeerConnection
   sender?: RTCRtpSender
@@ -264,22 +309,144 @@ export function useCallDiagnostics(): CallDiagnostics {
   const revision = ref(0)
   const events: DiagnosticEvent[] = []
   const links: LinkDiagnostic[] = []
+  const episodes: Episode[] = []
+  const active = new Map<string, Episode>()
+  const recentRtt = new Map<string, number[]>()
+  const pendingRtt = new Map<string, MediaSample>()
+  let episodesDropped = 0
   let sequence = 0
   let eventsDropped = 0
   let linksDropped = 0
   let startedAt: string | null = null
 
+  function newEpisode(link: LinkDiagnostic, kind: EpisodeKind, start: number): Episode {
+    const episode: Episode = {
+      peer: link.id,
+      name: link.name,
+      kind,
+      start,
+      end: null,
+      outcome: null,
+      baselineMs: null,
+      peakMs: null,
+      peakLoss: null,
+      samples: [],
+      events: [],
+      samplesDropped: 0,
+      eventsDropped: 0
+    }
+    episode.samples = link.samples.filter((point) => Date.parse(point.at) >= start - CONTEXT_MS)
+    episode.events = events.filter(
+      (item) => (!item.peer || item.peer === link.id) && Date.parse(item.at) >= start - CONTEXT_MS
+    )
+    episodes.push(episode)
+    if (episodes.length > MAX_EPISODES) {
+      const index = episodes.findIndex((item) => item.end !== null && item !== episode)
+      const [removed] = episodes.splice(index < 0 ? 0 : index, 1)
+      for (const [key, item] of active) if (item === removed) active.delete(key)
+      episodesDropped++
+    }
+    return episode
+  }
+
+  function finish(episode: Episode, now: number, outcome: NonNullable<Episode['outcome']>): void {
+    episode.end = now
+    episode.outcome = outcome
+    active.delete(`${episode.peer}:${episode.kind}`)
+  }
+
+  function inspect(
+    link: LinkDiagnostic,
+    previous: MediaSample | undefined,
+    point: MediaSample
+  ): void {
+    const now = Date.parse(point.at)
+    const loss = intervalLoss(previous, point)
+    if (loss && loss.expected >= 40 && loss.lost >= 3 && loss.percent >= 3) {
+      const last = [...episodes]
+        .reverse()
+        .find((item) => item.peer === link.id && item.kind === 'loss')
+      const episode =
+        last && last.end !== null && now - last.end <= CONTEXT_MS
+          ? last
+          : newEpisode(link, 'loss', previous ? Date.parse(previous.at) : now)
+      episode.end = now
+      episode.outcome = 'last-spike'
+      if (!episode.peakLoss || loss.percent > episode.peakLoss.percent) episode.peakLoss = loss
+    }
+
+    const rtt = point.rttMs
+    const key = `${link.id}:rtt`
+    const episode = active.get(key)
+    if (rtt === null) {
+      pendingRtt.delete(link.id)
+      return
+    }
+    if (episode && episode.baselineMs !== null) {
+      episode.peakMs = Math.max(episode.peakMs ?? rtt, rtt)
+      if (rtt <= episode.baselineMs + Math.max(25, episode.baselineMs * 0.25)) {
+        finish(episode, now, 'recovered')
+      }
+      return
+    }
+
+    const baseline = recentRtt.get(link.id) ?? []
+    const sorted = [...baseline].sort((a, b) => a - b)
+    const usual = sorted[Math.floor(sorted.length / 2)]
+    if (baseline.length >= 5 && rtt >= usual + Math.max(75, usual * 0.75)) {
+      const first = pendingRtt.get(link.id)
+      if (first?.rttMs != null && now - Date.parse(first.at) <= 6000) {
+        const opened = newEpisode(link, 'rtt', Date.parse(first.at))
+        opened.baselineMs = usual
+        opened.peakMs = Math.max(first.rttMs, rtt)
+        active.set(key, opened)
+        pendingRtt.delete(link.id)
+      } else {
+        pendingRtt.set(link.id, point)
+      }
+      return
+    }
+    pendingRtt.delete(link.id)
+    baseline.push(rtt)
+    if (baseline.length > 15) baseline.shift()
+    recentRtt.set(link.id, baseline)
+  }
+
   function record(event: string, link?: DiagnosticSource, detail?: unknown): void {
     const at = new Date().toISOString()
     if (event === 'media.started') startedAt = at
 
-    events.push({
+    const entry: DiagnosticEvent = {
       at,
       event,
       peer: link?.diagnostic.id,
       peerName: link?.diagnostic.name,
       detail
-    })
+    }
+    events.push(entry)
+    const now = Date.parse(at)
+    for (const episode of episodes) {
+      if (entry.peer && entry.peer !== episode.peer) continue
+      if (episode.end !== null && now > episode.end + CONTEXT_MS) continue
+      if (episode.events.length < 128) episode.events.push(entry)
+      else episode.eventsDropped++
+    }
+    if (link && event === 'peer.connection-state') {
+      const key = `${link.diagnostic.id}:connection`
+      const episode = active.get(key)
+      if (!episode && (detail === 'disconnected' || detail === 'failed')) {
+        active.set(key, newEpisode(link.diagnostic, 'connection', now))
+      } else if (episode && detail === 'connected') {
+        finish(episode, now, 'recovered')
+      }
+    }
+    if (link && event === 'peer.closed') {
+      for (const episode of active.values()) {
+        if (episode.peer === link.diagnostic.id) finish(episode, now, 'closed')
+      }
+      recentRtt.delete(link.diagnostic.id)
+      pendingRtt.delete(link.diagnostic.id)
+    }
     if (events.length > 512) {
       events.shift()
       eventsDropped++
@@ -383,12 +550,32 @@ export function useCallDiagnostics(): CallDiagnostics {
         record('media.state-changed', link, state)
       }
 
-      diagnostic.samples.push({
+      const previous = diagnostic.samples.at(-1)
+      const point: MediaSample = {
         at: new Date().toISOString(),
         rttMs,
-        audio: readAudio(stats, diagnostic.samples.at(-1))
-      })
-      if (diagnostic.samples.length > 60) diagnostic.samples.shift()
+        audio: readAudio(stats, previous)
+      }
+      diagnostic.samples.push(point)
+      const now = Date.parse(point.at)
+      while (
+        diagnostic.samples.length > 301 ||
+        now - Date.parse(diagnostic.samples[0].at) > HISTORY_MS
+      )
+        diagnostic.samples.shift()
+      for (const episode of episodes) {
+        if (
+          episode.peer !== diagnostic.id ||
+          (episode.end !== null && now > episode.end + CONTEXT_MS)
+        )
+          continue
+        episode.samples.push(point)
+        if (episode.samples.length > MAX_EPISODE_SAMPLES) {
+          episode.samples.splice(6, 1)
+          episode.samplesDropped++
+        }
+      }
+      inspect(diagnostic, previous, point)
       revision.value++
     } catch {
       if (isCurrent() && !diagnostic.statsError) {
@@ -408,6 +595,11 @@ export function useCallDiagnostics(): CallDiagnostics {
   }
 
   function reset(): void {
+    episodes.length = 0
+    active.clear()
+    recentRtt.clear()
+    pendingRtt.clear()
+    episodesDropped = 0
     events.length = 0
     links.length = 0
     sequence = 0
@@ -431,6 +623,12 @@ export function useCallDiagnostics(): CallDiagnostics {
         userAgent: navigator.userAgent,
         diagnosticEventsDropped: eventsDropped,
         diagnosticLinksDropped: linksDropped,
+        episodesDropped,
+        episodes: episodes.map((episode) => ({
+          ...episode,
+          start: new Date(episode.start).toISOString(),
+          end: episode.end === null ? null : new Date(episode.end).toISOString()
+        })),
         events,
         links: links.map((link) => ({
           id: link.id,
@@ -469,6 +667,30 @@ export function useCallDiagnostics(): CallDiagnostics {
       )
     }
 
+    lines.push('', 'Заметные эпизоды:')
+    if (!episodes.length) lines.push('  Не зафиксированы по текущим правилам.')
+    for (const episode of [...episodes].sort((a, b) => a.start - b.start)) {
+      const from = new Date(episode.start).toISOString()
+      const until = episode.end === null ? '' : ` → ${new Date(episode.end).toISOString()}`
+      const outcome =
+        episode.outcome === 'recovered'
+          ? ' · восстановилось'
+          : episode.outcome === 'closed'
+            ? ' · закрыто без наблюдаемого восстановления'
+            : episode.outcome === null
+              ? ' · восстановление пока не зафиксировано'
+              : ''
+      const loss = episode.peakLoss
+      const detail =
+        episode.kind === 'rtt'
+          ? `RTT: обычно ${milliseconds(episode.baselineMs)} → пик ${milliseconds(episode.peakMs)}`
+          : loss
+            ? `входящие RTP-потери: ${loss.percent.toFixed(1)}% (${loss.lost} из ${loss.expected})`
+            : 'соединение прервалось или завершилось ошибкой'
+      lines.push(`  ${from}${until} · ${episode.name} · ${detail}${outcome}`)
+    }
+    if (episodesDropped) lines.push(`  Вытеснено эпизодов: ${episodesDropped}.`)
+
     const recent = events.filter((item) => item.event !== 'media.state-changed').slice(-12)
     if (recent.length) {
       lines.push('', 'Последние события:')
@@ -489,7 +711,7 @@ export function useCallDiagnostics(): CallDiagnostics {
   return {
     available,
     revision,
-    graphLinks: () => links,
+    graphLinks: () => links.map((link) => ({ ...link, samples: link.samples.slice(-60) })),
     record,
     createLink,
     closeLink,

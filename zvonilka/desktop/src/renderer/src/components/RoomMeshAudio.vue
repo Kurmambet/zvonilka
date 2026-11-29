@@ -91,10 +91,21 @@ let testTimer = 0
 
 const diagnostics = useCallDiagnostics()
 const graphOpen = ref(false)
+
+const diagnosticsOpen = ref(false)
+const documentVisible = ref(document.visibilityState === 'visible')
+
+const graphActive = computed(
+  () => diagnosticsOpen.value && graphOpen.value && documentVisible.value
+)
+
+function syncGraphVisibility(): void {
+  documentVisible.value = document.visibilityState === 'visible'
+}
 const graphPeer = ref('')
 const graphMode = ref<'rtt' | 'bitrate' | 'loss'>('rtt')
 const graphLinks = computed(() => {
-  if (!graphOpen.value) return []
+  if (!graphActive.value) return []
   void diagnostics.revision.value
   return diagnostics.graphLinks().slice()
 })
@@ -110,6 +121,30 @@ const graph = computed(() => {
   const mode = graphMode.value
   const inbound = samples.map((sample) => sample.audio.find((row) => row.direction === 'in'))
   const outbound = samples.map((sample) => sample.audio.find((row) => row.direction === 'out'))
+  const losses = inbound.map((row, i) => {
+    const before = inbound[i - 1]
+
+    if (
+      !row ||
+      !before ||
+      row.stream !== before.stream ||
+      row.packets === null ||
+      before.packets === null ||
+      row.lost === null ||
+      before.lost === null
+    ) {
+      return null
+    }
+
+    const received = row.packets - before.packets
+    const lost = row.lost - before.lost
+    const expected = received + lost
+
+    if (received < 0 || lost < 0 || expected <= 0) return null
+
+    return { lost, expected, percent: (lost / expected) * 100 }
+  })
+
   const values =
     mode === 'bitrate'
       ? [
@@ -119,20 +154,9 @@ const graph = computed(() => {
       : [
           mode === 'rtt'
             ? samples.map((sample) => sample.rttMs)
-            : inbound.map((row, i) => {
-                const before = inbound[i - 1]
-                if (
-                  !row ||
-                  !before ||
-                  row.stream !== before.stream ||
-                  row.lost === null ||
-                  before.lost === null
-                ) {
-                  return null
-                }
-                return Math.max(0, row.lost - before.lost)
-              })
+            : losses.map((loss) => loss?.percent ?? null)
         ]
+
   const peak = Math.ceil(Math.max(1, ...values.flat().map((value) => value ?? 0)))
   const times = samples.map((sample) => Date.parse(sample.at))
   const first = times[0] ?? 0
@@ -140,7 +164,7 @@ const graph = computed(() => {
   const series = values.map((line) =>
     line.flatMap((value, index) => {
       if (value === null) return []
-      const x = (i: number): number => 8 + (312 * (times[i] - first)) / duration
+      const x = (i: number): number => 54 + (266 * (times[i] - first)) / duration
       const y = (v: number): number => 68 - (60 * v) / peak
       const previous = line[index - 1]
       return [
@@ -149,7 +173,8 @@ const graph = computed(() => {
           x: x(index),
           y: y(value),
           segment:
-            previous != null ? `M${x(index - 1)},${y(previous)} L${x(index)},${y(value)}` : ''
+            previous != null ? `M${x(index - 1)},${y(previous)} L${x(index)},${y(value)}` : '',
+          loss: mode === 'loss' ? losses[index] : null
         }
       ]
     })
@@ -1035,6 +1060,8 @@ onMounted(() => {
 
   navigator.mediaDevices.addEventListener('devicechange', refreshMicrophones)
   void refreshMicrophones()
+  syncGraphVisibility()
+  document.addEventListener('visibilitychange', syncGraphVisibility)
 })
 
 onBeforeUnmount(() => {
@@ -1045,6 +1072,7 @@ onBeforeUnmount(() => {
   unsubscribe()
   update([])
   if (playbackContext) void playbackContext.close().catch(() => {})
+  document.removeEventListener('visibilitychange', syncGraphVisibility)
 })
 </script>
 
@@ -1148,14 +1176,18 @@ onBeforeUnmount(() => {
     <p v-if="microphoneError" class="audio-error" role="alert">{{ microphoneError }}</p>
   </section>
 
-  <details v-if="diagnosticsAvailable || wsDiagnostics.length" class="diagnostics-panel">
+  <details
+    v-if="diagnosticsAvailable || wsDiagnostics.length"
+    class="diagnostics-panel"
+    @toggle="diagnosticsOpen = ($event.currentTarget as HTMLDetailsElement).open"
+  >
     <summary>Диагностика звонка</summary>
     <details
       class="call-graph"
       @toggle="graphOpen = ($event.currentTarget as HTMLDetailsElement).open"
     >
       <summary>График связи</summary>
-      <div v-if="graphOpen && graphLink" class="call-graph-body">
+      <div v-if="graphActive && graphLink" class="call-graph-body">
         <div class="call-graph-controls">
           <label v-if="graphLinks.length > 1">
             Собеседник
@@ -1190,8 +1222,17 @@ onBeforeUnmount(() => {
           {{ graphValue(graph.incoming?.jitterMs, 'мс') }}
         </p>
         <template v-if="graph.series.some((line) => line.length)">
-          <svg viewBox="0 0 328 76" role="img" aria-label="История выбранной метрики">
-            <path d="M8,8 V68 H320" fill="none" stroke="#657080" />
+          <svg viewBox="0 0 328 89" role="img" aria-label="История выбранной метрики">
+            <path d="M54,8 V68 H320" fill="none" stroke="#657080" />
+            <g fill="currentColor" font-size="9">
+              <text x="49" y="11" text-anchor="end">
+                {{ graph.peak }}
+                {{ graphMode === 'rtt' ? 'мс' : graphMode === 'bitrate' ? 'кбит/с' : '%.' }}
+              </text>
+              <text x="49" y="71" text-anchor="end">0</text>
+              <text x="54" y="82">−{{ graph.seconds }} с</text>
+              <text x="320" y="82" text-anchor="end">0 с</text>
+            </g>
             <g
               v-for="(line, index) in graph.series"
               :key="index"
@@ -1199,26 +1240,21 @@ onBeforeUnmount(() => {
             >
               <g v-for="point in line" :key="point.index">
                 <path v-if="point.segment" :d="point.segment" fill="none" stroke="currentColor" />
-                <circle :cx="point.x" :cy="point.y" r="1.5" fill="currentColor" />
+                <circle :cx="point.x" :cy="point.y" r="1.5" fill="currentColor">
+                  <title v-if="point.loss">
+                    {{ point.loss.percent.toFixed(2) }}% · потеряно {{ point.loss.lost }} из
+                    {{ point.loss.expected }} ожидаемых
+                  </title>
+                </circle>
               </g>
             </g>
           </svg>
-          <p>
-            Шкала: 0–{{ graph.peak }}
-            {{
-              graphMode === 'rtt'
-                ? 'мс'
-                : graphMode === 'bitrate'
-                  ? 'кбит/с'
-                  : 'пакетов за интервал'
-            }}
-            · {{ graph.seconds }} с
-          </p>
+          <p v-if="graphMode === 'loss'">Доля входящих RTP-потерь за интервал замера.</p>
           <p v-if="graphMode === 'bitrate'">Голубой — приём, оранжевый — передача.</p>
         </template>
         <p v-else>Пока нет данных для этой метрики.</p>
       </div>
-      <p v-else-if="graphOpen">Ожидаем замеры соединения.</p>
+      <p v-else-if="graphActive">Ожидаем замеры соединения.</p>
     </details>
     <button type="button" @click="refreshRouteReport">Сетевой отчёт</button>
     <p v-if="routeReport" class="route-report" role="status">{{ routeReport }}</p>
@@ -1245,7 +1281,6 @@ onBeforeUnmount(() => {
 }
 
 .call-graph-body {
-  max-width: 25rem;
   margin-block: 0.375rem;
   padding: 0.5rem;
   background: var(--color-background-soft);
